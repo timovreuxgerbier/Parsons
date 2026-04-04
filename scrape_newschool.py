@@ -17,7 +17,14 @@ Strategy:
   2. Search JS bundles for Algolia credentials or other API endpoints
   3. If Algolia found → query Algolia API directly
   4. If other API found → query it directly
-  5. Fallback → print manual instructions
+  5. Fallback → Banner 8 at alvin.newschool.edu (HTML scrape)
+  6. Final fallback → print manual instructions
+
+Banner 8 details (confirmed via network analysis):
+  - Endpoint: POST alvin.newschool.edu/prbn/bwckschd.p_get_crse_unsec
+  - Returns: HTML table (not JSON)
+  - Term code: YYYY + 10 (fall) → Fall 2026 = 202610
+  - "dummy" sentinel required before each real sel_* value
 
 Run:
   pip install requests beautifulsoup4
@@ -190,39 +197,33 @@ CANDIDATE_APIS = [
     "{base}/api/v2/courses",
     "{base}/courses.json",
     "{base}/search.json",
-    # Banner self-service (alvin.newschool.edu)
-    "https://alvin.newschool.edu/StudentRegistrationSsb/ssb/classSearch/get_classes",
-    "https://alvin.newschool.edu/StudentRegistrationSsb/ssb/searchResults/searchResults",
 ]
+
+# Unofficial Ellucian Banner REST wrapper (covers 750+ institutions)
+COLLEGEPLANNER_API = "https://api.collegeplanner.io/v1"
 
 
 def probe_api_candidates(session: requests.Session) -> dict | None:
-    print("[3] Probing known API endpoint patterns...")
+    print("[3] Probing API endpoint patterns...")
 
-    # Banner SSB style - very common
-    banner_base = "https://alvin.newschool.edu"
-    endpoints = [
-        f"{banner_base}/StudentRegistrationSsb/ssb/classSearch/get_classes",
-        f"{banner_base}/StudentRegistrationSsb/ssb/searchResults/searchResults",
-        f"{banner_base}/StudentRegistrationSsb/ssb/term/search?mode=search",
-    ]
+    # Check unofficial Ellucian Banner REST API (collegeplanner.io)
+    try:
+        r = session.get(f"{COLLEGEPLANNER_API}/colleges", headers=JSON_HEADERS, timeout=15)
+        print(f"  collegeplanner.io/colleges → {r.status_code}")
+        if r.status_code == 200:
+            colleges = r.json()
+            for college in colleges:
+                name = str(college.get("name", "")).lower()
+                key = college.get("key", "")
+                if "new school" in name or "newschool" in name:
+                    print(f"  ✓ Found New School in collegeplanner.io: key={key}")
+                    return {"type": "collegeplanner", "key": key}
+    except Exception as e:
+        print(f"  collegeplanner.io → Error: {e}")
 
-    for ep in endpoints:
-        try:
-            r = session.get(ep, headers=JSON_HEADERS, timeout=15)
-            print(f"  {ep} → {r.status_code}")
-            if r.status_code in (200, 201):
-                return {"type": "banner_ssb", "base": banner_base, "endpoint": ep, "data": r.json()}
-        except Exception as e:
-            print(f"  {ep} → Error: {e}")
-
-    # Custom API guesses
+    # Custom API guesses on courses.newschool.edu
     for pattern in CANDIDATE_APIS:
-        if "{base}" in pattern:
-            ep = pattern.format(base=BASE_URL)
-        else:
-            ep = pattern
-
+        ep = pattern.format(base=BASE_URL)
         try:
             r = session.get(ep, headers=JSON_HEADERS, timeout=15)
             print(f"  {ep} → {r.status_code}")
@@ -291,101 +292,222 @@ def query_algolia(app_id: str, api_key: str, index_name: str) -> list[dict]:
 
 
 # ──────────────────────────────────────────────────────────────
-# STEP 4b: Query Banner SSB API
+# STEP 4b: Query Banner 8 HTML endpoint (confirmed approach for New School)
 # ──────────────────────────────────────────────────────────────
+# New School runs Banner 8.7.x at alvin.newschool.edu/prbn/
+# The search endpoint returns HTML (not JSON).
+# Term code format: YYYY + 10 (fall) → Fall 2026 = 202610
 
-def query_banner_ssb(session: requests.Session, base_url: str) -> list[dict]:
-    print("[4b] Querying Banner SSB API...")
+BANNER8_BASE = "https://alvin.newschool.edu/prbn"
+BANNER8_TERM = "202610"
 
-    # First: get CSRF token / session via term search
-    term_url = f"{base_url}/StudentRegistrationSsb/ssb/term/search?mode=search"
+def query_banner8(session: requests.Session) -> list[dict]:
+    from bs4 import BeautifulSoup
+    print("[4b] Querying Banner 8 HTML endpoint at alvin.newschool.edu...")
+
+    # Initialize session (get cookies)
+    init_url = f"{BANNER8_BASE}/bwckschd.p_disp_dyn_sched"
     try:
-        r = session.get(term_url, headers=HEADERS, timeout=15)
-        print(f"  Term endpoint: {r.status_code}")
-    except Exception as e:
-        print(f"  Term endpoint error: {e}")
+        r = session.get(init_url, headers=HEADERS, timeout=30)
+        print(f"  Init page → HTTP {r.status_code}")
 
-    # Get available terms
-    terms_url = f"{base_url}/StudentRegistrationSsb/ssb/classSearch/getTerms?searchTerm=&offset=1&max=20"
-    try:
-        r = session.get(terms_url, headers=JSON_HEADERS, timeout=15)
-        if r.status_code == 200:
-            terms = r.json()
-            print(f"  Available terms: {[t.get('description', t.get('code')) for t in terms[:10]]}")
-            # Find Fall 2026 term code
-            fall2026_code = None
-            for t in terms:
-                desc = str(t.get("description", "")).lower()
+        # Try to find actual Fall 2026 term code from the dropdown
+        soup = BeautifulSoup(r.text, "html.parser")
+        term_select = soup.find("select", {"name": "p_term"})
+        term_code = BANNER8_TERM
+        if term_select:
+            for opt in term_select.find_all("option"):
+                desc = opt.text.lower()
                 if "fall" in desc and "2026" in desc:
-                    fall2026_code = t.get("code")
-                    print(f"  Found Fall 2026 term code: {fall2026_code}")
+                    term_code = opt.get("value", BANNER8_TERM).strip()
+                    print(f"  Found Fall 2026 term code: {term_code}")
                     break
     except Exception as e:
-        print(f"  Terms endpoint error: {e}")
-        fall2026_code = None
+        print(f"  Init error: {e}")
+        term_code = BANNER8_TERM
 
-    # Common Fall 2026 term codes in Banner: 202640, 202680, 202690
-    if not fall2026_code:
-        # Try common Banner term code patterns: YYYYMM where fall = 09 or 08
-        for code in ["202640", "202680", "202670", "202660"]:
-            test_url = f"{base_url}/StudentRegistrationSsb/ssb/classSearch/get_classes?term={code}&pageOffset=0&pageMaxSize=10"
-            try:
-                r = session.get(test_url, headers=JSON_HEADERS, timeout=15)
-                if r.status_code == 200:
-                    data = r.json()
-                    if data.get("totalCount", 0) > 0 or "data" in data:
-                        fall2026_code = code
-                        print(f"  Guessed Fall 2026 term code: {code}")
-                        break
-            except Exception:
-                pass
+    # POST term selection to advance session state
+    search_url = f"{BANNER8_BASE}/bwckschd.p_get_crse_unsec"
+    form_headers = {**HEADERS, "Content-Type": "application/x-www-form-urlencoded",
+                    "Referer": init_url}
 
-    if not fall2026_code:
-        print("  Could not determine Fall 2026 term code.")
+    # Banner 8 requires "dummy" sentinel before each real sel_* value
+    # Credits filter: sel_from_cred=3 & sel_to_cred=3
+    # Level filter: sel_levl=GR (Graduate)
+    params = [
+        ("term_in", term_code),
+        ("sel_subj", "dummy"), ("sel_day", "dummy"), ("sel_schd", "dummy"),
+        ("sel_insm", "dummy"), ("sel_camp", "dummy"), ("sel_levl", "dummy"),
+        ("sel_sess", "dummy"), ("sel_instr", "dummy"), ("sel_ptrm", "dummy"),
+        ("sel_attr", "dummy"),
+        ("sel_subj", "%"),      # all subjects
+        ("sel_crse", ""),
+        ("sel_title", ""),
+        ("sel_schd", "%"),
+        ("sel_insm", "%"),      # all instruction methods (filter In-Person post-hoc)
+        ("sel_camp", "%"),      # all campuses (filter NYC post-hoc)
+        ("sel_levl", "GR"),     # Graduate level
+        ("sel_ptrm", "%"),
+        ("sel_instr", "%"),
+        ("sel_sess", "%"),
+        ("sel_attr", "%"),
+        ("sel_from_cred", "3"),
+        ("sel_to_cred", "3"),
+        ("begin_hh", "0"), ("begin_mi", "0"), ("begin_ap", "a"),
+        ("end_hh", "0"), ("end_mi", "0"), ("end_ap", "a"),
+    ]
+    body = "&".join(f"{k}={requests.utils.quote(str(v))}" for k, v in params)
+
+    try:
+        r = session.post(search_url, data=body, headers=form_headers, timeout=120)
+        print(f"  Search POST → HTTP {r.status_code}, {len(r.text)} chars")
+        if r.status_code != 200:
+            print(f"  Response snippet: {r.text[:300]}")
+            return []
+    except Exception as e:
+        print(f"  Search POST error: {e}")
         return []
 
-    # Now search with filters
-    all_courses = []
-    page_offset = 0
-    page_size = 500
+    # Parse HTML table response
+    return parse_banner8_html(r.text)
 
-    # Banner SSB filter parameters (varies by institution)
-    params = {
-        "term": fall2026_code,
-        "campus": "M",          # Try 'M' for main/NYC campus
-        "scheduleType": "LEC",  # Lecture (In-Person)
-        "instructionalMethod": "P",  # P = In-Person
-        "courseNumberRange": "5000:7999",
-        "pageOffset": 0,
-        "pageMaxSize": page_size,
-        "sortColumn": "subjectDescription",
-        "sortDirection": "asc",
-    }
 
-    search_url = f"{base_url}/StudentRegistrationSsb/ssb/searchResults/searchResults"
+def parse_banner8_html(html: str) -> list[dict]:
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html, "html.parser")
 
-    while True:
-        params["pageOffset"] = page_offset
+    error = soup.find("div", {"class": "errortext"})
+    if error:
+        print(f"  Banner error: {error.text.strip()[:200]}")
+        return []
+
+    tables = soup.find_all("table", {"class": "datadisplaytable"})
+    if not tables:
+        no_cls = soup.find(string=re.compile(r"No classes were found", re.I))
+        if no_cls:
+            print("  Banner: No classes found (term may not be available yet)")
+        else:
+            snippet = html[:400].replace("\n", " ")
+            print(f"  No datadisplaytable found. Page: {snippet}")
+        return []
+
+    results = []
+    for table in tables:
+        caption = table.find("caption")
+        course_title = caption.text.strip() if caption else ""
+        for row in table.find_all("tr"):
+            cells = row.find_all("td", {"class": "dddefault"})
+            if len(cells) < 16:
+                continue
+            try:
+                crn = cells[1].text.strip()
+                subj = cells[2].text.strip()
+                crse = cells[3].text.strip()
+                cred_raw = cells[6].text.strip()
+                title = cells[7].text.strip() or course_title
+                days = cells[8].text.strip().replace(" ", "")
+                time_raw = cells[9].text.strip()
+                rem = cells[12].text.strip()
+                instructor = cells[19].text.strip() if len(cells) > 19 else "TBA"
+                attribute = cells[22].text.strip() if len(cells) > 22 else ""
+
+                try:
+                    status = "Open" if int(rem) > 0 else "Closed"
+                except ValueError:
+                    status = "Open"
+
+                open_to = ("Degree Students with Restrictions"
+                           if re.search(r"restrict", attribute, re.I) else "Degree Students")
+
+                def fmt_time(raw):
+                    m = re.match(r"(\d{4})\s*[-–]\s*(\d{4})", raw)
+                    if m:
+                        def c(t):
+                            h, mn = int(t[:2]), int(t[2:])
+                            s = "AM" if h < 12 else "PM"
+                            h = h % 12 or 12
+                            return f"{h}:{mn:02d} {s}"
+                        return f"{c(m.group(1))}-{c(m.group(2))}"
+                    return raw
+
+                cred = float(re.search(r"(\d+\.?\d*)", cred_raw).group(1)) if re.search(r"\d", cred_raw) else 3
+
+                results.append({
+                    "course_code": f"{subj}{crse}",
+                    "crn": crn,
+                    "title": title,
+                    "college": "",
+                    "faculty": re.sub(r"\s*\([A-Z]+\)", "", instructor).strip() or "TBA",
+                    "days": days,
+                    "time": fmt_time(time_raw),
+                    "status": status,
+                    "open_to": open_to,
+                    "credits": int(cred) if cred == int(cred) else cred,
+                })
+            except Exception as e:
+                continue
+
+    print(f"  Parsed {len(results)} sections from HTML")
+    return results
+
+
+# ──────────────────────────────────────────────────────────────
+# STEP 4c: Query unofficial Ellucian Banner REST API
+# ──────────────────────────────────────────────────────────────
+
+def query_collegeplanner(session: requests.Session, college_key: str) -> list[dict]:
+    """Use api.collegeplanner.io to fetch sections for New School."""
+    print(f"[4c] Querying collegeplanner.io for college key: {college_key}")
+    base = "https://api.collegeplanner.io/v1"
+
+    # Get terms to find Fall 2026
+    try:
+        r = session.get(f"{base}/terms", params={"college": college_key}, headers=JSON_HEADERS, timeout=20)
+        terms = r.json() if r.status_code == 200 else []
+        fall_term = None
+        for t in terms:
+            desc = str(t.get("description", "")).lower()
+            if "fall" in desc and "2026" in desc:
+                fall_term = t.get("code", t.get("term"))
+                print(f"  Fall 2026 term: {fall_term}")
+                break
+        if not fall_term and terms:
+            print(f"  Available terms: {[(t.get('description'), t.get('code')) for t in terms[:8]]}")
+            return []
+    except Exception as e:
+        print(f"  Terms error: {e}")
+        return []
+
+    # Get all subjects
+    try:
+        r = session.get(f"{base}/subjects", params={"college": college_key, "term": fall_term},
+                        headers=JSON_HEADERS, timeout=20)
+        subjects = [s.get("code") for s in r.json()] if r.status_code == 200 else []
+    except Exception:
+        subjects = []
+
+    all_sections = []
+    for subj in subjects:
         try:
-            r = session.get(search_url, params=params, headers=JSON_HEADERS, timeout=30)
-            print(f"  Offset {page_offset}: HTTP {r.status_code}")
-            if r.status_code != 200:
-                break
-            data = r.json()
-            sections = data.get("data", [])
-            if not sections:
-                break
-            all_courses.extend(sections)
-            print(f"  Got {len(sections)} sections (total: {len(all_courses)})")
-            if len(sections) < page_size:
-                break
-            page_offset += page_size
-            time.sleep(0.3)
-        except Exception as e:
-            print(f"  Error: {e}")
-            break
+            # Get courses for this subject
+            r = session.get(f"{base}/courses",
+                            params={"college": college_key, "term": fall_term, "subject": subj},
+                            headers=JSON_HEADERS, timeout=20)
+            courses = r.json() if r.status_code == 200 else []
+            for course in courses:
+                course_num = course.get("number", "")
+                r2 = session.get(f"{base}/sections",
+                                 params={"college": college_key, "term": fall_term,
+                                         "subject": subj, "number": course_num},
+                                 headers=JSON_HEADERS, timeout=20)
+                if r2.status_code == 200:
+                    all_sections.extend(r2.json())
+            time.sleep(0.1)
+        except Exception:
+            continue
 
-    return all_courses
+    print(f"  Total sections from collegeplanner: {len(all_sections)}")
+    return all_sections
 
 
 # ──────────────────────────────────────────────────────────────
@@ -659,14 +781,15 @@ def main():
             all_raw = [normalize_algolia_hit(h) for h in hits]
             source = "algolia"
         else:
-            # Step 3: probe Banner SSB and other endpoints
+            # Step 3: probe API candidates (collegeplanner.io unofficial wrapper + custom)
             result = probe_api_candidates(session)
 
-            if result and result.get("type") == "banner_ssb":
-                banner_base = result["base"]
-                sections = query_banner_ssb(session, banner_base)
-                all_raw = [normalize_banner_section(s) for s in sections]
-                source = "banner_ssb"
+            if result and result.get("type") == "collegeplanner":
+                # Use the unofficial Ellucian Banner REST wrapper
+                college_key = result["key"]
+                sections = query_collegeplanner(session, college_key)
+                all_raw = [normalize_algolia_hit(s) for s in sections]
+                source = "collegeplanner"
 
             elif result and result.get("type") == "custom":
                 print(f"[4c] Found custom API at {result['endpoint']}")
@@ -674,12 +797,18 @@ def main():
                 if isinstance(data, list):
                     all_raw = data
                 elif isinstance(data, dict):
-                    # Common wrappers
                     for key in ("data", "results", "courses", "sections", "hits"):
                         if key in data and isinstance(data[key], list):
                             all_raw = data[key]
                             break
                 source = "custom"
+
+            else:
+                # Step 4b: Fallback to Banner 8 HTML scraper
+                print("[4b] Falling back to Banner 8 HTML endpoint at alvin.newschool.edu...")
+                raw_sections = query_banner8(session)
+                all_raw = raw_sections  # already normalized by parse_banner8_html
+                source = "banner8"
 
     except requests.exceptions.RequestException as e:
         print(f"\n[!] Network error: {e}")
