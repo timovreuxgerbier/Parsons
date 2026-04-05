@@ -20,6 +20,7 @@ Run:
 Output: newschool_fall2026_courses.csv
 """
 
+import argparse
 import csv
 import re
 import sys
@@ -37,6 +38,7 @@ SECTION_DETAIL_URL = f"{BANNER_BASE}/bwckschd.p_disp_detail_sched"
 FALL_2026_TERM = "202610"
 
 OUTPUT_CSV = "newschool_fall2026_courses.csv"
+DEBUG_HTML_FILE = "banner_response.html"
 
 HEADERS = {
     "User-Agent": (
@@ -527,6 +529,22 @@ def write_csv(rows: list[dict], filename: str = OUTPUT_CSV):
 # ──────────────────────────────────────────────────────────────
 
 def main():
+    parser = argparse.ArgumentParser(description="New School Banner 8 Course Scraper")
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help=(
+            "Save the raw HTML response to banner_response.html and exit. "
+            "Use this to inspect Banner's actual page structure before parsing."
+        ),
+    )
+    parser.add_argument(
+        "--subject",
+        default=None,
+        help="Limit search to a single subject code (e.g. PSAM). Default: all subjects.",
+    )
+    args = parser.parse_args()
+
     session = requests.Session()
 
     print("=" * 60)
@@ -555,6 +573,28 @@ def main():
     # If no subjects found, fall back to wildcard (%)
     if not subjects:
         subjects = ["%"]
+
+    # ------------------------------------------------------------------
+    # Debug mode: fetch one page, save raw HTML, and exit so you can
+    # inspect Banner's actual structure before rewriting the parser.
+    # ------------------------------------------------------------------
+    if args.debug:
+        debug_subj = args.subject or (subjects[0] if subjects and subjects[0] != "%" else "%")
+        print(f"\n[DEBUG] Fetching raw HTML for subject={debug_subj!r} ...")
+        html = search_courses(session, term_code, debug_subj)
+        if not html:
+            print("[DEBUG] Got empty response — cannot save.")
+            sys.exit(1)
+        with open(DEBUG_HTML_FILE, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        print(f"[DEBUG] Saved {len(html):,} chars → {DEBUG_HTML_FILE}")
+        print(f"[DEBUG] Open that file and look for the table/class structure")
+        print(f"        that contains course rows, then update parse_html_results().")
+        sys.exit(0)
+
+    # Override subjects list if --subject was passed
+    if args.subject:
+        subjects = [args.subject]
 
     # Step 3: Execute searches
     # For large datasets, query subject-by-subject to avoid timeouts.
